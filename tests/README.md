@@ -167,9 +167,7 @@ may be intended are listed separately.
 
 **Wrong or silently ignored results**
 
-| Test | Problem |
-|---|---|
-| `ImarisConversionTest/imageSizeIsNotPaddedToBlocks` | The Parallel_Imaris_Writer adds `size mod blockSize` to the image size it records (e.g., 20 becomes 24 with blocks of 16) and counts the padding in the histograms. |
+None at the moment (`ImarisConversionTest/imageSizeIsNotPaddedToBlocks` was fixed by Parallel_Imaris_Writer 1.2.0).
 
 **Errors**
 
