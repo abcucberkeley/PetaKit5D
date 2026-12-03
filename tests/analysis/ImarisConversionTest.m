@@ -167,12 +167,16 @@ classdef ImarisConversionTest < pktest.TestCase
             % conversion of the others is not reported as failed
             dataPath = testCase.writeTimeSeries();
             emptyPath = testCase.createTempFolder();
-            warnState = warning('off', 'all');
+            % the warning is read from the captured text, not lastwarn: on
+            % Windows the fileattrib(..., 'g') of the other dataset's result
+            % folder warns after it ('File user characters ignored on Windows');
+            % the captured text wraps long warnings, so whitespace is collapsed
+            warnState = warning('on', 'all');
             testCase.addTeardown(@() warning(warnState));
-            lastwarn('');
-            XR_imaris_conversion_data_wrapper({dataPath, emptyPath}, 'channelPatterns', {'CamA', 'CamB'}, ...
-                'blockSize', [16, 16, 16], 'parseCluster', false, 'masterCompute', true, 'cpusPerTask', 2);
-            testCase.verifySubstring(lastwarn(), 'does not contain any file');
+            convert = @() XR_imaris_conversion_data_wrapper({dataPath, emptyPath}, 'channelPatterns', {'CamA', 'CamB'}, ...
+                'blockSize', [16, 16, 16], 'parseCluster', false, 'masterCompute', true, 'cpusPerTask', 2); %#ok<NASGU>
+            out = evalc('convert()');
+            testCase.verifySubstring(regexprep(out, '\s+', ' '), 'does not contain any file');
             testCase.verifyTrue(exist([dataPath, 'imaris/', sprintf(testCase.Fsn, 0, 'CamA'), '.ims'], 'file') == 2, ...
                 'The dataset with files was not converted.');
             testCase.verifyFalse(isfolder([emptyPath, 'imaris']), 'A result folder was made for the empty dataset.');
