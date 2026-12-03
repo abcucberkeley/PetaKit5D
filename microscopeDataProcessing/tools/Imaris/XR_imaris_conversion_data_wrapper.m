@@ -17,7 +17,7 @@ function XR_imaris_conversion_data_wrapper(dataPaths, varargin)
 %        parseCluster : true|false (default: true). Use slurm cluster for the processing.
 %       masterCompute : true|false (default: true). Master job node is involved in the processing.
 %           jobLogDir : char (default: '../job_logs'). Path for the slurm job logs.
-%         cpusPerTask : a number (default: 1). The number of cpu cores per task for slurm job submission.
+%         cpusPerTask : a number (default: 24). The number of cpu cores per task for slurm job submission.
 %                uuid : empty or a uuid string (default: ''). uuid string as part of the temporate result paths.
 %             mccMode : true|false (default: false). Use mcc mode.
 %          configFile : empty or char (default: ''). Path for the config file for job submission.
@@ -25,8 +25,10 @@ function XR_imaris_conversion_data_wrapper(dataPaths, varargin)
 % The converter (Parallel_Imaris_Writer) converts uint8, uint16, uint32 and
 % single data of one class: files of other classes, or of several classes,
 % are refused before anything is written (convert them to uint16 or single
-% first). The channels are named after the channel patterns. A conversion
-% that fails is an error.
+% first), as are files of different sizes and an inputBbox outside a file:
+% all datasets are checked before any result folder is made or cleared. The
+% channels are named after the channel patterns. A conversion that fails is
+% an error.
 %
 %
 % Author: Xiongtao Ruan (06/23/2022)
@@ -118,6 +120,13 @@ if numel(overwrite) == 1
     overwrite = repmat(overwrite, 1, 2);
 end
 
+% inputBbox: [ymin, xmin, zmin, ymax, xmax, zmax], 1-based and inclusive
+if ~isempty(inputBbox) && (numel(inputBbox) ~= 6 || any(inputBbox ~= round(inputBbox)) || ...
+        any(inputBbox(1 : 3) < 1) || any(inputBbox(1 : 3) > inputBbox(4 : 6)))
+    error('XR_imaris_conversion_data_wrapper:badBbox', ['inputBbox %s is not a box [ymin, xmin, zmin, ' ...
+        'ymax, xmax, zmax] of whole numbers with 1 <= min <= max.'], mat2str(inputBbox));
+end
+
 % check if a slurm-based computing cluster exists
 if parseCluster
     [parseCluster, job_log_fname, job_log_error_fname, slurm_constraint_str] = checkSlurmCluster(dataPath, jobLogDir);
@@ -134,6 +143,8 @@ inputFullpaths = cell(nd, 1);
 tmpFsns = cell(nd, 1);
 tmpFullpaths = cell(nd, 1);
 outputFullpaths = cell(nd, 1);
+ffsns = cell(nd, 1);
+% check every dataset before any result folder is made or cleared
 for d = 1 : nd
     dataPath = dataPaths{d};
     dataPath_fst = dataPath;        
@@ -156,7 +167,18 @@ for d = 1 : nd
     % the converter converts uint8, uint16, uint32 and single data of one
     % class, and would fail on others only in its task
     check_image_classes(fns, zarrFile);
-    [~, ffsn] = fileparts(fsn{1});
+    [~, ffsns{d}] = fileparts(fsn{1});
+end
+
+for d = 1 : nd
+    if isempty(inputFullpaths{d})
+        continue;
+    end
+    dataPath_fst = dataPaths{d};
+    if iscell(dataPath_fst)
+        dataPath_fst = dataPath_fst{1};
+    end
+    ffsn = ffsns{d};
 
     imsPath = [dataPath_fst, imsName, '/'];
     if overwrite(1) && exist(imsPath, 'dir')
@@ -223,15 +245,29 @@ for d = 1 : nd
         blockSize_str, bbox_str, rename_str);
 end
 
-% use slurm job wrapper for computing
-is_done_flag = generic_computing_frameworks_wrapper(inputFullpaths, outputFullpaths, func_strs, ...
-    'cpusPerTask', cpusPerTask, 'parseCluster', parseCluster, 'masterCompute', masterCompute, ...
-    'language', 'bash', jobLogDir=jobLogDir, mccMode=mccMode, configFile=configFile);
+% use slurm job wrapper for computing (the datasets with files: an empty
+% path of a skipped one made the framework fail)
+is_task = ~cellfun(@isempty, outputFullpaths(:));
+is_failed = false(nd, 1);
+if any(is_task)
+    is_done_flag = generic_computing_frameworks_wrapper(inputFullpaths(is_task), outputFullpaths(is_task), ...
+        func_strs(is_task), 'cpusPerTask', cpusPerTask, 'parseCluster', parseCluster, 'masterCompute', masterCompute, ...
+        'language', 'bash', jobLogDir=jobLogDir, mccMode=mccMode, configFile=configFile);
+    is_failed(is_task) = ~is_done_flag(:);
+end
 
 % a failed conversion: the converter's error is in the output of the task
 % (or its job log)
-is_failed = ~is_done_flag(:) & ~cellfun(@isempty, outputFullpaths(:));
 if any(is_failed)
+    % the framework's lock of a local task (<output name>.tmp) would hold a
+    % rerun for 3 minutes
+    for d = find(is_failed(:)')
+        [outPath, outName] = fileparts(outputFullpaths{d});
+        lockFn = sprintf('%s/%s.tmp', outPath, outName);
+        if exist(lockFn, 'file')
+            delete(lockFn);
+        end
+    end
     error('XR_imaris_conversion_data_wrapper:conversionFailed', ['The conversion to %s failed; the ' ...
         'converter''s ERROR line is in the output of its task (or its job log).'], ...
         strjoin(outputFullpaths(is_failed), ', '));
@@ -242,10 +278,9 @@ end
 
 function [fns, fsns] = dataset_files(folders, zarrFile, channelPatterns)
 % the files of a dataset that the converter takes: the files of its folders
-% whose names contain a channel pattern, .tif and .tiff for tiff input (the
-% converter also takes them in upper case, and refuses files of other sizes
-% or classes itself), .zarr for zarr input. fns are the full paths, fsns the
-% names, in the listing's order
+% whose names contain a channel pattern, .tif and .tiff (in any case) for
+% tiff input, .zarr for zarr input, as the converter finds them. fns are the
+% full paths, fsns the names, in the listing's order
 
 if ischar(folders)
     folders = {folders};
@@ -265,7 +300,7 @@ for i = 1 : numel(folders)
     if zarrFile
         is_input = endsWith(names, '.zarr');
     else
-        is_input = endsWith(names, {'.tif', '.tiff'});
+        is_input = endsWith(names, {'.tif', '.tiff'}, 'IgnoreCase', true);
     end
     is_input = is_input & contains(names, channelPatterns);
     fns = [fns; strcat(folder, names(is_input))]; %#ok<AGROW>
@@ -335,7 +370,7 @@ function [] = check_image_sizes(fns, inputBbox)
 % the converter takes the size of the first file for every time point and
 % channel, and would write the others wrong
 
-if numel(fns) < 2
+if isempty(inputBbox) && numel(fns) < 2
     return;
 end
 sz = ones(numel(fns), 3);

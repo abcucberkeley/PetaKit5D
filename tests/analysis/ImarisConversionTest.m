@@ -115,14 +115,18 @@ classdef ImarisConversionTest < pktest.TestCase
             hist = h5read(imsFn, [g, '/Histogram']);
             testCase.verifyEqual(sum(double(hist)), prod(bbox(4 : 6) - bbox(1 : 3) + 1));
         end
-    end
 
-    methods (Test, TestTags = {'Integration', 'Slow'})
         function failedConversionIsAnError(testCase)
             % a conversion that fails (here a damaged zarr chunk, which
             % Parallel_Imaris_Writer 1.1.0 wrote as zeros) is an error, and
-            % no output is left. Slow: the job framework tries a failed
-            % local task 3 times, 3 minutes apart
+            % neither an output nor the framework's lock of the task
+            % (<name>.tmp, which would hold a rerun for 3 minutes) is left.
+            % One try (a config file with maxTrialNum 1): the framework tries
+            % a failed local task 3 times, 3 minutes apart
+            configFn = [testCase.createTempFolder(), 'one_try.json'];
+            fid = fopen(configFn, 'w');
+            fprintf(fid, '{"maxTrialNum": 1}');
+            fclose(fid);
             dataPath = testCase.writeTimeSeries('zarr');
             zarrFn = [dataPath, sprintf(testCase.Fsn, 1, 'CamB'), '.zarr'];
             chunks = dir(zarrFn);
@@ -133,13 +137,46 @@ classdef ImarisConversionTest < pktest.TestCase
             fclose(fid);
             testCase.verifyError(@() XR_imaris_conversion_data_wrapper({dataPath}, 'channelPatterns', {'CamA', 'CamB'}, ...
                 'zarrFile', true, 'blockSize', [16, 16, 16], 'parseCluster', false, 'masterCompute', true, ...
-                'cpusPerTask', 2), 'XR_imaris_conversion_data_wrapper:conversionFailed');
+                'cpusPerTask', 2, 'configFile', configFn), 'XR_imaris_conversion_data_wrapper:conversionFailed');
             ims = dir([dataPath, 'imaris/*.ims']);
             testCase.verifyEmpty(ims, 'An .ims file was left.');
+            locks = dir([dataPath, 'imaris/*.tmp']);
+            testCase.verifyEmpty(locks, 'The lock of the failed task was left.');
         end
-    end
 
-    methods (Test, TestTags = {'Integration'})
+        function upperCaseTiffExtensionsAreConverted(testCase)
+            % Parallel_Imaris_Writer 1.2.0 takes .TIF and .TIFF (any case),
+            % as the Python port's listing does
+            dataPath = testCase.createTempFolder();
+            exts = {'.TIF', '.TIFF'};
+            for c = 1 : 2
+                writetiff(uint16(100 + randi(100, testCase.ImSize)), ...
+                    [dataPath, sprintf(testCase.Fsn, 0, testCase.Cams{c}), exts{c}]);
+            end
+            XR_imaris_conversion_data_wrapper({dataPath}, 'channelPatterns', {'CamA', 'CamB'}, ...
+                'pixelSizes', testCase.PixelSizes, 'blockSize', [16, 16, 16], 'parseCluster', false, ...
+                'masterCompute', true, 'cpusPerTask', 2);
+            imsFn = [dataPath, 'imaris/', sprintf(testCase.Fsn, 0, 'CamA'), '.ims'];
+            testCase.assertTrue(exist(imsFn, 'file') == 2, 'The Imaris file was not written.');
+            info = h5info(imsFn, '/DataSet/ResolutionLevel 0/TimePoint 0');
+            testCase.verifyNumElements(info.Groups, 2);
+        end
+
+        function datasetWithoutFilesIsSkippedNotFailed(testCase)
+            % a dataset with no files is skipped with a warning, and the
+            % conversion of the others is not reported as failed
+            dataPath = testCase.writeTimeSeries();
+            emptyPath = testCase.createTempFolder();
+            warnState = warning('off', 'all');
+            testCase.addTeardown(@() warning(warnState));
+            lastwarn('');
+            XR_imaris_conversion_data_wrapper({dataPath, emptyPath}, 'channelPatterns', {'CamA', 'CamB'}, ...
+                'blockSize', [16, 16, 16], 'parseCluster', false, 'masterCompute', true, 'cpusPerTask', 2);
+            testCase.verifySubstring(lastwarn(), 'does not contain any file');
+            testCase.verifyTrue(exist([dataPath, 'imaris/', sprintf(testCase.Fsn, 0, 'CamA'), '.ims'], 'file') == 2, ...
+                'The dataset with files was not converted.');
+            testCase.verifyFalse(isfolder([emptyPath, 'imaris']), 'A result folder was made for the empty dataset.');
+        end
 
         function classesTheConverterTakesAreConverted(testCase, inputType)
             % Parallel_Imaris_Writer 1.2.0 writes uint8, uint16, uint32
@@ -263,12 +300,100 @@ classdef ImarisConversionTest < pktest.TestCase
             writetiff(int16(randi(100, testCase.ImSize)), [dataPath, sprintf(testCase.Fsn, 0, 'CamA'), '.tif']);
             testCase.verifyError(@() XR_imaris_conversion_data_wrapper({dataPath}, 'channelPatterns', {'CamA'}, ...
                 'parseCluster', false, 'cpusPerTask', 2), 'XR_imaris_conversion_data_wrapper:unsupportedClass');
+            message = '';
             try
                 XR_imaris_conversion_data_wrapper({dataPath}, 'channelPatterns', {'CamA'}, 'parseCluster', false, 'cpusPerTask', 2);
             catch ME
-                testCase.verifySubstring(ME.message, 'is of class int16');
-                testCase.verifySubstring(ME.message, 'convert it to uint16 or single first');
+                message = ME.message;
             end
+            testCase.verifySubstring(message, 'is of class int16');
+            testCase.verifySubstring(message, 'convert it to uint16 or single first');
+        end
+
+        function classesOfEveryTimePointAreChecked(testCase)
+            % a later time point of another class (in the dataset's folder,
+            % or in a second folder of the dataset) is refused before any
+            % output
+            for k = 1 : 3
+                dataPath = testCase.writeTimeSeries();
+                fn = [dataPath, sprintf(testCase.Fsn, 1, 'CamB'), '.tif'];
+                folders = {dataPath};
+                switch k
+                    case 1
+                        writetiff(int16(randi(100, testCase.ImSize)), fn);
+                        id = 'unsupportedClass';
+                    case 2
+                        writetiff(uint8(randi(100, testCase.ImSize)), fn);
+                        id = 'classMismatch';
+                    case 3
+                        % time point 2 in a second folder of the dataset
+                        folder2 = testCase.createTempFolder();
+                        writetiff(int16(randi(100, testCase.ImSize)), [folder2, sprintf(testCase.Fsn, 2, 'CamB'), '.tif']);
+                        writetiff(uint16(randi(100, testCase.ImSize)), [folder2, sprintf(testCase.Fsn, 2, 'CamA'), '.tif']);
+                        folders = {{dataPath, folder2}};
+                        id = 'unsupportedClass';
+                end
+                spy = testCase.applyFixture(pktest.FrameworkSpyFixture);
+                testCase.verifyError(@() XR_imaris_conversion_data_wrapper(folders, 'channelPatterns', {'CamA', 'CamB'}, ...
+                    'parseCluster', false, 'cpusPerTask', 2), ['XR_imaris_conversion_data_wrapper:', id], sprintf('case %d', k));
+                testCase.verifyEmpty(spy.getCalls(), sprintf('case %d: the converter ran.', k));
+                testCase.verifyFalse(isfolder([dataPath, 'imaris']), sprintf('case %d: an output folder was made.', k));
+            end
+        end
+
+        function noDatasetIsTouchedWhenOneIsRefused(testCase)
+            % all datasets are checked before any result folder is made or
+            % (with overwrite) cleared: a refused second dataset leaves the
+            % first one's existing result as it was, and makes no folder
+            for overwrite = [false, true]
+                for existing = [false, true]
+                    what = sprintf('overwrite %d, existing result %d', overwrite, existing);
+                    ds1 = testCase.writeTimeSeries();
+                    if existing
+                        mkdir([ds1, 'imaris']);
+                        fclose(fopen([ds1, 'imaris/old_result.ims'], 'w'));
+                    end
+                    ds2 = testCase.createTempFolder();
+                    for c = 1 : 2
+                        writetiff(int16(randi(100, testCase.ImSize)), [ds2, sprintf(testCase.Fsn, 0, testCase.Cams{c}), '.tif']);
+                    end
+                    spy = testCase.applyFixture(pktest.FrameworkSpyFixture);
+                    testCase.verifyError(@() XR_imaris_conversion_data_wrapper({ds1, ds2}, 'channelPatterns', {'CamA', 'CamB'}, ...
+                        'parseCluster', false, 'cpusPerTask', 2, 'overwrite', overwrite), ...
+                        'XR_imaris_conversion_data_wrapper:unsupportedClass', what);
+                    testCase.verifyEmpty(spy.getCalls(), [what, ': the converter ran.']);
+                    testCase.verifyFalse(isfolder([ds2, 'imaris']), [what, ': a folder was made for the refused dataset.']);
+                    if existing
+                        testCase.verifyTrue(isfile([ds1, 'imaris/old_result.ims']), [what, ': the existing result was removed.']);
+                        left = dir([ds1, 'imaris']);
+                        testCase.verifyEqual(sort(setdiff({left.name}, {'.', '..'})), {'old_result.ims'}, what);
+                    else
+                        testCase.verifyFalse(isfolder([ds1, 'imaris']), [what, ': a folder was made for the first dataset.']);
+                    end
+                end
+            end
+        end
+
+        function badBoxesAreRefused(testCase)
+            % inputBbox is checked up front for every dataset, also one of a
+            % single file: a box that is not 1 <= min <= max, and a box
+            % outside the file
+            dataPath = testCase.createTempFolder();
+            writetiff(uint16(randi(100, testCase.ImSize)), [dataPath, sprintf(testCase.Fsn, 0, 'CamA'), '.tif']);
+            boxes = {[0, 1, 1, 10, 10, 10], 'badBbox'; [5, 5, 5, 2, 2, 2], 'badBbox'; [1, 1, 1, 10, 10], 'badBbox'; ...
+                [1.5, 1, 1, 10, 10, 10], 'badBbox'; [1, 1, 1, 10, 10, testCase.ImSize(3) + 1], 'sizeMismatch'};
+            spy = testCase.applyFixture(pktest.FrameworkSpyFixture);
+            for i = 1 : size(boxes, 1)
+                testCase.verifyError(@() XR_imaris_conversion_data_wrapper({dataPath}, 'channelPatterns', {'CamA'}, ...
+                    'parseCluster', false, 'cpusPerTask', 2, 'inputBbox', boxes{i, 1}), ...
+                    ['XR_imaris_conversion_data_wrapper:', boxes{i, 2}], mat2str(boxes{i, 1}));
+            end
+            testCase.verifyEmpty(spy.getCalls(), 'The converter ran.');
+            testCase.verifyFalse(isfolder([dataPath, 'imaris']), 'An output folder was made.');
+            % a box inside the file
+            XR_imaris_conversion_data_wrapper({dataPath}, 'channelPatterns', {'CamA'}, ...
+                'parseCluster', false, 'cpusPerTask', 2, 'inputBbox', [1, 1, 1, 10, 10, testCase.ImSize(3)]);
+            testCase.verifyNumElements(spy.getCalls(), 1);
         end
 
         function failedTasksAreErrors(testCase)
