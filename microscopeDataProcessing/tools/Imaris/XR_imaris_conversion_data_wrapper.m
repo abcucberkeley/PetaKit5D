@@ -13,15 +13,22 @@ function XR_imaris_conversion_data_wrapper(dataPaths, varargin)
 %            zarrFile : true|false (default: false). Use Zarr file as input.
 %           blockSize : 1x3 vector (default: [64, 64, 64]). Block/chunk size for Imaris output.
 %           inputBbox : empty or 1x6 vector (default: []). Input bounding box for crop. Definiation: [ymin, xmin, zmin, ymax, xmax, zmax].
-%                       Zarr input only: the bundled converter crops tiff input wrong.
 %       converterPath : empty or char (default: ''). Converter binary path. If empty, use the default one within the software.
 %        parseCluster : true|false (default: true). Use slurm cluster for the processing.
 %       masterCompute : true|false (default: true). Master job node is involved in the processing.
 %           jobLogDir : char (default: '../job_logs'). Path for the slurm job logs.
-%         cpusPerTask : a number (default: 1). The number of cpu cores per task for slurm job submission.
+%         cpusPerTask : a number (default: 24). The number of cpu cores per task for slurm job submission.
 %                uuid : empty or a uuid string (default: ''). uuid string as part of the temporate result paths.
 %             mccMode : true|false (default: false). Use mcc mode.
 %          configFile : empty or char (default: ''). Path for the config file for job submission.
+%
+% The converter (Parallel_Imaris_Writer) converts uint8, uint16, uint32 and
+% single data of one class: files of other classes, or of several classes,
+% are refused before anything is written (convert them to uint16 or single
+% first), as are files of different sizes and an inputBbox outside a file:
+% all datasets are checked before any result folder is made or cleared. The
+% channels are named after the channel patterns. A conversion that fails is
+% an error.
 %
 %
 % Author: Xiongtao Ruan (06/23/2022)
@@ -113,11 +120,11 @@ if numel(overwrite) == 1
     overwrite = repmat(overwrite, 1, 2);
 end
 
-% the bundled Parallel_Imaris_Writer crops the output of tiff input but not
-% the tiff it reads, which scrambles the image
-if ~isempty(inputBbox) && ~zarrFile
-    error('XR_imaris_conversion_data_wrapper:bboxNeedsZarr', ['inputBbox works with zarr input only: the ' ...
-        'bundled converter crops tiff input wrong. Convert the tiff files to zarr first, then crop.']);
+% inputBbox: [ymin, xmin, zmin, ymax, xmax, zmax], 1-based and inclusive
+if ~isempty(inputBbox) && (numel(inputBbox) ~= 6 || any(inputBbox ~= round(inputBbox)) || ...
+        any(inputBbox(1 : 3) < 1) || any(inputBbox(1 : 3) > inputBbox(4 : 6)))
+    error('XR_imaris_conversion_data_wrapper:badBbox', ['inputBbox %s is not a box [ymin, xmin, zmin, ' ...
+        'ymax, xmax, zmax] of whole numbers with 1 <= min <= max.'], mat2str(inputBbox));
 end
 
 % check if a slurm-based computing cluster exists
@@ -136,6 +143,8 @@ inputFullpaths = cell(nd, 1);
 tmpFsns = cell(nd, 1);
 tmpFullpaths = cell(nd, 1);
 outputFullpaths = cell(nd, 1);
+ffsns = cell(nd, 1);
+% check every dataset before any result folder is made or cleared
 for d = 1 : nd
     dataPath = dataPaths{d};
     dataPath_fst = dataPath;        
@@ -143,17 +152,7 @@ for d = 1 : nd
         dataPath_fst = dataPath{1};
     end
     
-    if zarrFile
-        dir_info = dir([dataPath_fst, '*zarr']);
-    else
-        dir_info = dir([dataPath_fst, '*tif']);        
-    end
-    fsn = {dir_info.name}';
-    is_included = false(numel(fsn), 1);
-    for c = 1 : numel(channelPatterns)
-        is_included = is_included | contains(fsn, channelPatterns{c});
-    end
-    fsn = fsn(is_included);
+    [~, fsn] = dataset_files(dataPath_fst, zarrFile, channelPatterns);
 
     if ~isempty(fsn)
         inputFullpaths{d} = sprintf('%s/%s', dataPath_fst, fsn{1});
@@ -163,8 +162,23 @@ for d = 1 : nd
     end
     % the converter takes the size of the first file for every time point
     % and channel, so files of other sizes would be written wrong
-    check_image_sizes(dataPath, zarrFile, channelPatterns, inputBbox);
-    [~, ffsn] = fileparts(fsn{1});
+    fns = dataset_files(dataPath, zarrFile, channelPatterns);
+    check_image_sizes(fns, inputBbox);
+    % the converter converts uint8, uint16, uint32 and single data of one
+    % class, and would fail on others only in its task
+    check_image_classes(fns, zarrFile);
+    [~, ffsns{d}] = fileparts(fsn{1});
+end
+
+for d = 1 : nd
+    if isempty(inputFullpaths{d})
+        continue;
+    end
+    dataPath_fst = dataPaths{d};
+    if iscell(dataPath_fst)
+        dataPath_fst = dataPath_fst{1};
+    end
+    ffsn = ffsns{d};
 
     imsPath = [dataPath_fst, imsName, '/'];
     if overwrite(1) && exist(imsPath, 'dir')
@@ -224,43 +238,139 @@ for d = 1 : nd
         rename_str = sprintf('mv "%s" "%s"', tmpFullpaths{d}, outputFullpaths{d});
     end
 
+    % the converter exits with an error (after an "ERROR:" line) when the
+    % conversion fails, and the output is then not renamed
     func_strs{d} = sprintf('"%s" -P "%s" -F "%s" -n "%s" -r %s -v %s -o "%s" -b %s %s && %s', converterPath, ...
         channelPatterns_str, dataPath_str, tmpFsns{d}, type_str, voxelsize_str, imsPaths{d}, ...
         blockSize_str, bbox_str, rename_str);
 end
 
-% use slurm job wrapper for computing
-generic_computing_frameworks_wrapper(inputFullpaths, outputFullpaths, func_strs, ...
-    'cpusPerTask', cpusPerTask, 'parseCluster', parseCluster, 'masterCompute', masterCompute, ...
-    'language', 'bash', jobLogDir=jobLogDir, mccMode=mccMode, configFile=configFile);
+% use slurm job wrapper for computing (the datasets with files: an empty
+% path of a skipped one made the framework fail)
+is_task = ~cellfun(@isempty, outputFullpaths(:));
+is_failed = false(nd, 1);
+if any(is_task)
+    is_done_flag = generic_computing_frameworks_wrapper(inputFullpaths(is_task), outputFullpaths(is_task), ...
+        func_strs(is_task), 'cpusPerTask', cpusPerTask, 'parseCluster', parseCluster, 'masterCompute', masterCompute, ...
+        'language', 'bash', jobLogDir=jobLogDir, mccMode=mccMode, configFile=configFile);
+    is_failed(is_task) = ~is_done_flag(:);
+end
+
+% a failed conversion: the converter's error is in the output of the task
+% (or its job log)
+if any(is_failed)
+    % the framework's lock of a local task (<output name>.tmp) would hold a
+    % rerun for 3 minutes
+    for d = find(is_failed(:)')
+        [outPath, outName] = fileparts(outputFullpaths{d});
+        lockFn = sprintf('%s/%s.tmp', outPath, outName);
+        if exist(lockFn, 'file')
+            delete(lockFn);
+        end
+    end
+    error('XR_imaris_conversion_data_wrapper:conversionFailed', ['The conversion to %s failed; the ' ...
+        'converter''s ERROR line is in the output of its task (or its job log).'], ...
+        strjoin(outputFullpaths(is_failed), ', '));
+end
 
 end
 
 
-function [] = check_image_sizes(folders, zarrFile, channelPatterns, inputBbox)
-% the files of a dataset (those of its folders with the channel patterns)
-% have one size, or all contain inputBbox (the converter crops each to it):
-% the converter takes the size of the first file for every time point and
-% channel, and would write the others wrong
+function [fns, fsns] = dataset_files(folders, zarrFile, channelPatterns)
+% the files of a dataset that the converter takes: the files of its folders
+% whose names contain a channel pattern, .tif and .tiff (in any case) for
+% tiff input, .zarr for zarr input, as the converter finds them. fns are the
+% full paths, fsns the names, in the listing's order
 
 if ischar(folders)
     folders = {folders};
 end
 fns = {};
+fsns = {};
 for i = 1 : numel(folders)
     folder = folders{i};
+    if isempty(folder)
+        continue;
+    end
     if ~endsWith(folder, '/')
         folder = [folder, '/'];
     end
-    if zarrFile
-        dir_info = dir([folder, '*zarr']);
-    else
-        dir_info = dir([folder, '*tif']);
-    end
+    dir_info = dir(folder);
     names = {dir_info.name}';
-    fns = [fns; strcat(folder, names(contains(names, channelPatterns)))]; %#ok<AGROW>
+    if zarrFile
+        is_input = endsWith(names, '.zarr');
+    else
+        is_input = endsWith(names, {'.tif', '.tiff'}, 'IgnoreCase', true);
+    end
+    is_input = is_input & contains(names, channelPatterns);
+    fns = [fns; strcat(folder, names(is_input))]; %#ok<AGROW>
+    fsns = [fsns; names(is_input)]; %#ok<AGROW>
 end
-if numel(fns) < 2
+
+end
+
+
+function [] = check_image_classes(fns, zarrFile)
+% the files are of one class the converter converts (uint8, uint16, uint32
+% or single): it refuses other classes (double, signed integers, ...) and
+% files of different classes. A class that can't be read here (e.g., a zarr
+% v3 array) is left to the converter
+
+supported = {'uint8', 'uint16', 'uint32', 'single'};
+classes = cell(numel(fns), 1);
+for i = 1 : numel(fns)
+    classes{i} = file_class(fns{i}, zarrFile);
+end
+known = find(~cellfun(@isempty, classes));
+if isempty(known)
+    return;
+end
+k = known(find(~ismember(classes(known), supported), 1));
+if ~isempty(k)
+    error('XR_imaris_conversion_data_wrapper:unsupportedClass', ['%s is of class %s; the converter ' ...
+        '(Parallel_Imaris_Writer) converts uint8, uint16, uint32 and single data: convert it to uint16 ' ...
+        'or single first.'], fns{k}, classes{k});
+end
+k = known(find(~strcmp(classes(known), classes{known(1)}), 1));
+if ~isempty(k)
+    error('XR_imaris_conversion_data_wrapper:classMismatch', ['The files to convert differ in class ' ...
+        '(%s: %s, %s: %s); every time point and channel must have one class.'], fns{known(1)}, ...
+        classes{known(1)}, fns{k}, classes{k});
+end
+
+end
+
+
+function [cls] = file_class(fn, zarrFile)
+% a file's class without reading its data ('' if unknown)
+
+cls = '';
+try
+    if zarrFile
+        zInfo = getZarrInfo(fn);
+        dtypes = {'b1', 'logical'; 'i1', 'int8'; 'u1', 'uint8'; 'i2', 'int16'; 'u2', 'uint16'; ...
+            'i4', 'int32'; 'u4', 'uint32'; 'i8', 'int64'; 'u8', 'uint64'; 'f2', 'half'; 'f4', 'single'; ...
+            'f8', 'double'};
+        k = find(strcmp(dtypes(:, 1), zInfo.ddtype(end - 1 : end)), 1);
+        if ~isempty(k)
+            cls = dtypes{k, 2};
+        end
+    else
+        cls = char(getImageDataType(fn));
+    end
+catch
+end
+
+end
+
+
+function [] = check_image_sizes(fns, inputBbox)
+% the files of a dataset (those of its folders with the channel patterns)
+% have one size, or all contain inputBbox (the converter crops each to it):
+% the converter takes the size of the first file for every time point and
+% channel, and would write the others wrong
+
+if isempty(inputBbox) && numel(fns) < 2
     return;
 end
 sz = ones(numel(fns), 3);

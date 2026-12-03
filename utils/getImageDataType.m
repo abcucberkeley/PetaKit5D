@@ -11,7 +11,8 @@ if nargin < 2
     zarrFile = false;
 end
 
-if strcmp(filePath(end - 2 : end), 'tif') || strcmp(filePath(end - 3 : end), 'tiff')
+% (.TIF and .TIFF too, as the Imaris converter and tifffile take them)
+if endsWith(filePath, {'tif', 'tiff'}, 'IgnoreCase', true)
     % directly call Big Image Tiff Reader using in MPageTiffAdapter.m
     tobj = matlab.io.internal.BigImageTiffReader(filePath);
     dtype = tobj.MLType;

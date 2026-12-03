@@ -16,7 +16,8 @@ function [imSize] = getImageSize(filePath)
 warnState = warning('off', 'all');
 restoreWarnings = onCleanup(@() warning(warnState));
 
-if strcmp(filePath(end - 2 : end), 'tif') || strcmp(filePath(end - 3 : end), 'tiff')
+% (.TIF and .TIFF too, as the Imaris converter and tifffile take them)
+if endsWith(filePath, {'tif', 'tiff'}, 'IgnoreCase', true)
     % tobj = Tiff(filePath, 'r');
     % Height = getTag(tobj, 'ImageLength');
     % Width = getTag(tobj, 'ImageWidth');
